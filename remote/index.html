@@ -116,9 +116,10 @@
     <div class="actions">
       <button id="openLink" class="primary">Open on TV</button>
       <button id="pasteLink">Paste and open</button>
-      <button class="closeSheet">Cancel</button>
+      <button class="closeSheet">Done</button>
     </div>
-    <p class="small">YouTube links open in the TV's YouTube app. Other links open in its Internet browser.</p>
+    <p id="linkNote" class="small hidden" style="color:#b9d7ff">Sent. If YouTube shows "Who's watching?", pick a profile on the TV, then tap <b>Send again</b>.</p>
+    <p class="small">YouTube links play in the TV's YouTube app. Other links open in its Internet browser.</p>
   </div>
 </div>
 
@@ -147,7 +148,6 @@
 const $ = (id) => document.getElementById(id);
 const CLIENT_NAME = btoa('iPhone remote');
 const YOUTUBE_APP = '111299001912';
-const YOUTUBE_LINK_FORMAT = 'short'; // 'short' sends v=ID, 'url' sends the full watch link
 
 const settings = {
   ip: decodeURIComponent(location.hash.slice(1)) || localStorage.getItem('tvIp') || '',
@@ -410,13 +410,25 @@ function openLink(text) {
   if (!text) { toast('Paste a link first'); return; }
   const id = youtubeId(text);
   if (id) {
-    if (launch(YOUTUBE_APP, 'DEEP_LINK', YOUTUBE_LINK_FORMAT === 'url' ? `https://www.youtube.com/watch?v=${id}` : `v=${id}`)) toast('Opening in YouTube');
-  } else {
-    const url = /^https?:\/\//i.test(text) ? text : 'https://' + text;
-    if (launch('org.tizen.browser', 'NATIVE_LAUNCH', url)) toast('Opening in the browser');
+    // YouTube on this TV wants the bare video ID. If YouTube wasn't open it stops at
+    // "Who's watching?", so keep the sheet open for a second send after picking a profile.
+    if (launch(YOUTUBE_APP, 'DEEP_LINK', id)) {
+      $('linkInput').value = text;
+      $('linkNote').classList.remove('hidden');
+      $('openLink').textContent = 'Send again';
+      toast('Sent to YouTube');
+    }
+    return;
   }
+  const url = /^https?:\/\//i.test(text) ? text : 'https://' + text;
+  if (launch('org.tizen.browser', 'NATIVE_LAUNCH', url)) toast('Opening in the browser');
+  closeLinkSheet();
+}
+function closeLinkSheet() {
   $('linkSheet').classList.add('hidden');
   $('linkInput').value = '';
+  $('linkNote').classList.add('hidden');
+  $('openLink').textContent = 'Open on TV';
 }
 $('linkBtn').addEventListener('click', () => { $('linkSheet').classList.remove('hidden'); });
 $('openLink').addEventListener('click', () => openLink($('linkInput').value));
@@ -434,7 +446,10 @@ function openSettings() {
 }
 window.openSettings = openSettings;
 $('settingsBtn').addEventListener('click', openSettings);
-document.querySelectorAll('.sheet').forEach((s) => s.addEventListener('click', (e) => { if (e.target === s || e.target.classList.contains('closeSheet')) s.classList.add('hidden'); }));
+document.querySelectorAll('.sheet').forEach((s) => s.addEventListener('click', (e) => {
+  if (e.target !== s && !e.target.classList.contains('closeSheet')) return;
+  if (s.id === 'linkSheet') closeLinkSheet(); else s.classList.add('hidden');
+}));
 $('ipInput').addEventListener('input', () => { const v = $('ipInput').value.trim(); $('trustLink').href = v ? `https://${v}:8002/` : '#'; });
 $('saveSettings').addEventListener('click', () => {
   const ip = $('ipInput').value.trim();
