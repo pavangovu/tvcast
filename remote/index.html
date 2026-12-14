@@ -38,6 +38,8 @@
 
   #typing { display: flex; gap: 8px; align-items: center; background: var(--surface); border-radius: 18px; padding: 8px; }
   #text { flex: 1; min-width: 0; font: inherit; font-size: 17px; padding: 10px 12px; border-radius: 12px; border: 0; background: #000; color: var(--text); -webkit-user-select: text; user-select: text; outline: none; }
+  #gridMode { flex: none; height: 40px; padding: 0 12px; border-radius: 20px; font-size: 13px; font-weight: 600; color: var(--muted); background: transparent; border: 1px solid #3a3a3c; }
+  #gridMode.on { background: #ff0033; border-color: #ff0033; color: #fff; }
   #closeTyping { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; flex: none; }
   #typingNote { font-size: 12px; color: var(--muted); text-align: center; margin-top: -8px; }
 
@@ -85,6 +87,7 @@
 <div id="help" class="card hidden"><h2 id="helpTitle"></h2><div id="helpBody"></div></div>
 
 <div id="typing" class="hidden">
+  <button id="gridMode" aria-label="Type into YouTube's letter grid">YouTube</button>
   <input id="text" type="text" placeholder="Type…" enterkeyhint="go" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
   <button id="closeTyping" aria-label="Hide keyboard"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
 </div>
@@ -143,6 +146,7 @@
 
 <div id="toast"></div>
 
+<script src="grid.js"></script>
 <script>
 'use strict';
 const $ = (id) => document.getElementById(id);
@@ -357,10 +361,66 @@ $('power').addEventListener('click', () => {
 // iPhones only open the keyboard after a tap, so when the TV asks for text the
 // whole touch area becomes a "Tap to type" button.
 let syncTimer = null, lastSent = '';
+// YouTube draws its own letter grid and ignores typed text, so in "YouTube" mode the
+// remote walks that grid with arrow keys instead (see grid.js).
+let gridOn = false;
+function setGridMode(on) {
+  gridOn = on;
+  $('gridMode').classList.toggle('on', on);
+  $('text').placeholder = on ? 'Search YouTube…' : 'Type…';
+  updateTypingNote();
+}
+function updateTypingNote() {
+  const left = gridOn ? Math.max(0, YouTubeGrid.normalize($('text').value).length - grid.typed.length) : 0;
+  $('typingNote').textContent = !gridOn ? 'Appears on the TV as you type · Go submits'
+    : grid.busy && left > 1 ? `Typing into YouTube… ${left} letters to go`
+    : 'Types into YouTube\'s search · letters, space, - and \' · Go searches';
+}
+
+const GRID_GAP = 220; // ms between presses; YouTube drops presses that come faster
+const grid = { pos: null, typed: '', busy: false, run: 0, searchAfter: false };
+function gridReset() { grid.run++; grid.pos = null; grid.typed = ''; grid.busy = false; grid.searchAfter = false; }
+async function gridPress(keys, run) {
+  for (const k of keys) {
+    if (run !== grid.run) return false;
+    if (!ws || !accepted) { grid.pos = null; return false; } // cursor position unknown now: re-home next time
+    key(k);
+    await new Promise((r) => setTimeout(r, GRID_GAP));
+  }
+  return run === grid.run;
+}
+// Catch YouTube's box up with the phone's box one letter at a time, so a fast typist
+// never waits for a long plan that has gone stale.
+async function gridSync() {
+  if (grid.busy) return;
+  grid.busy = true;
+  const run = grid.run;
+  try {
+    if (!grid.pos) { const s = YouTubeGrid.start(); if (!(await gridPress(s.keys, run))) return; grid.pos = s.pos; grid.typed = ''; }
+    for (;;) {
+      updateTypingNote();
+      const target = YouTubeGrid.normalize($('text').value);
+      if (target === grid.typed) break;
+      const next = target.startsWith(grid.typed) ? target.slice(0, grid.typed.length + 1) : grid.typed.slice(0, -1);
+      const p = YouTubeGrid.plan(grid.pos, grid.typed, next);
+      if (!(await gridPress(p.keys, run))) return;
+      grid.pos = p.pos; grid.typed = next;
+    }
+    if (grid.searchAfter) {
+      const q = YouTubeGrid.search(grid.pos);
+      if (await gridPress(q.keys, run)) gridReset();
+    }
+  } finally {
+    if (run === grid.run) grid.busy = false;
+    updateTypingNote();
+  }
+}
+
 function setTvWantsText(on) {
   tvWantsText = on;
+  if (on && gridOn) { gridReset(); setGridMode(false); $('text').value = ''; } // the TV's own keyboard is up, so type normally
   $('tapToType').classList.toggle('hidden', !on || !$('typing').classList.contains('hidden'));
-  if (!on) closeTyping(false);
+  if (!on && !gridOn) closeTyping(false);
 }
 function openTyping() {
   $('typing').classList.remove('hidden');
@@ -368,11 +428,21 @@ function openTyping() {
   $('tapToType').classList.add('hidden');
   const input = $('text');
   input.value = ''; lastSent = '';
+  // The TV announces its own keyboard (imeStart) but not YouTube's grid, so when the
+  // TV hasn't asked for text, assume YouTube. The chip overrides it.
+  setGridMode(!tvWantsText);
+  gridReset();
+  updateTypingNote();
   input.focus();
 }
 function closeTyping(submit) {
-  flushText();
-  if (submit) endText();
+  if (gridOn) {
+    if (submit && $('text').value.trim()) { grid.searchAfter = true; gridSync(); toast('Searching YouTube…'); }
+    else gridReset();
+  } else {
+    flushText();
+    if (submit) endText();
+  }
   $('text').blur();
   $('typing').classList.add('hidden');
   $('typingNote').classList.add('hidden');
@@ -383,8 +453,19 @@ function flushText() {
   const v = $('text').value;
   if (v !== lastSent && ws && accepted) { sendText(v); lastSent = v; }
 }
-$('text').addEventListener('input', () => { if (!syncTimer) syncTimer = setTimeout(flushText, 100); });
+$('text').addEventListener('input', () => {
+  if (gridOn) { updateTypingNote(); gridSync(); return; }
+  if (!syncTimer) syncTimer = setTimeout(flushText, 100);
+});
 $('text').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); closeTyping(true); } });
+$('gridMode').addEventListener('pointerdown', (e) => e.preventDefault()); // keep the iPhone keyboard up
+$('gridMode').addEventListener('click', () => {
+  setGridMode(!gridOn);
+  gridReset(); lastSent = '';
+  $('text').value = '';
+  toast(gridOn ? 'YouTube search mode' : 'TV keyboard mode');
+});
+setGridMode(gridOn);
 $('closeTyping').addEventListener('pointerdown', (e) => e.preventDefault());
 $('closeTyping').addEventListener('click', () => closeTyping(false));
 $('tapToType').addEventListener('pointerdown', (e) => e.stopPropagation());
