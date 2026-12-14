@@ -214,7 +214,43 @@ function connect() {
   };
 }
 function scheduleRetry() { clearTimeout(retryTimer); retryTimer = setTimeout(connect, Math.min(3000 * failures, 15000) || 3000); }
-function disconnect() { clearTimeout(retryTimer); if (ws) { const s = ws; ws = null; try { s.close(); } catch (e) {} } }
+function disconnect() { clearTimeout(retryTimer); closeStatus(); if (ws) { const s = ws; ws = null; try { s.close(); } catch (e) {} } }
+
+// ---------- which app is on screen ----------
+// The remote-control channel can't answer this, but any other channel on the same
+// secure port answers Samsung's ms.application.get (running / visible), with no Allow
+// prompt. A WebSocket isn't subject to CORS, unlike the TV's HTTP status pages.
+let statusWs = null, statusReady = false, statusSeq = 0;
+const statusWaiting = {}, statusQueue = [];
+function openStatus() {
+  if (statusWs || !settings.ip) return;
+  let s;
+  try { s = new WebSocket(`wss://${settings.ip}:8002/api/v2/channels/com.tvcast.status?name=${CLIENT_NAME}`); } catch (e) { return; }
+  statusWs = s; statusReady = false;
+  s.onmessage = (e) => {
+    let m; try { m = JSON.parse(e.data); } catch (err) { return; }
+    if (m.event === 'ms.channel.connect') { statusReady = true; while (statusQueue.length) s.send(statusQueue.shift()); return; }
+    if (m.id && statusWaiting[m.id]) { statusWaiting[m.id](m.result || null); delete statusWaiting[m.id]; }
+  };
+  s.onclose = () => { if (statusWs === s) closeStatus(); };
+}
+function closeStatus() {
+  const s = statusWs; statusWs = null; statusReady = false; statusQueue.length = 0;
+  for (const k in statusWaiting) { statusWaiting[k](null); delete statusWaiting[k]; }
+  if (s) { try { s.close(); } catch (e) {} }
+}
+// Resolves to { running, visible } or null if the TV didn't answer in time.
+function appState(appId) {
+  return new Promise((resolve) => {
+    openStatus();
+    if (!statusWs) { resolve(null); return; }
+    const id = 'q' + (++statusSeq);
+    const timer = setTimeout(() => { delete statusWaiting[id]; resolve(null); }, 2000);
+    statusWaiting[id] = (r) => { clearTimeout(timer); resolve(r); };
+    const msg = JSON.stringify({ method: 'ms.application.get', id, params: { id: appId } });
+    if (statusReady) statusWs.send(msg); else statusQueue.push(msg);
+  });
+}
 function reconnectNow() { disconnect(); failures = 0; connect(); }
 
 function onTvEvent(m) {
@@ -428,14 +464,29 @@ function openTyping() {
   $('tapToType').classList.add('hidden');
   const input = $('text');
   input.value = ''; lastSent = '';
-  // The TV announces its own keyboard (imeStart) but not YouTube's grid, so when the
-  // TV hasn't asked for text, assume YouTube. The chip overrides it.
+  // The TV announces its own keyboard (imeStart) but not YouTube's grid. If it hasn't,
+  // ask the TV whether YouTube is on screen; if it can't say, assume YouTube.
+  // The chip overrides either way.
+  modeChosenByHand = false;
   setGridMode(!tvWantsText);
   gridReset();
   updateTypingNote();
-  input.focus();
+  input.focus(); // must happen inside the tap, before any waiting, or iOS won't show the keyboard
+  if (!tvWantsText) {
+    const asked = ++typingSession;
+    deciding = true; // hold typing until the TV answers (~0.1 s), so nothing goes out in the wrong mode
+    appState(YOUTUBE_APP).then((r) => {
+      if (asked !== typingSession || !deciding) return;
+      deciding = false;
+      if (r && !modeChosenByHand && !tvWantsText) setGridMode(!!r.visible);
+      if (!$('text').value) return;
+      if (gridOn) gridSync(); else flushText(); // catch up with anything typed while asking
+    });
+  }
 }
+let typingSession = 0, modeChosenByHand = false, deciding = false;
 function closeTyping(submit) {
+  deciding = false; typingSession++;
   if (gridOn) {
     if (submit && $('text').value.trim()) { grid.searchAfter = true; gridSync(); toast('Searching YouTube…'); }
     else gridReset();
@@ -454,12 +505,14 @@ function flushText() {
   if (v !== lastSent && ws && accepted) { sendText(v); lastSent = v; }
 }
 $('text').addEventListener('input', () => {
+  if (deciding) return; // sent once the TV says which app is on screen
   if (gridOn) { updateTypingNote(); gridSync(); return; }
   if (!syncTimer) syncTimer = setTimeout(flushText, 100);
 });
 $('text').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); closeTyping(true); } });
 $('gridMode').addEventListener('pointerdown', (e) => e.preventDefault()); // keep the iPhone keyboard up
 $('gridMode').addEventListener('click', () => {
+  modeChosenByHand = true; deciding = false;
   setGridMode(!gridOn);
   gridReset(); lastSent = '';
   $('text').value = '';
