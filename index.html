@@ -8,7 +8,8 @@
   html, body { margin: 0; height: 100%; background: #000; color: #eee; font-family: sans-serif; overflow: hidden; }
   video { position: fixed; top: 0; left: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
   #overlay { position: fixed; left: 0; right: 0; bottom: 6vh; text-align: center; font-size: 3vh; text-shadow: 0 0 8px #000; padding: 0 5vw; }
-  #overlay.center { top: 42vh; bottom: auto; font-size: 4vh; }
+  #overlay.center { top: 38vh; bottom: auto; font-size: 4vh; }
+  #info { position: fixed; left: 2vw; bottom: 2vh; font-size: 2vh; color: #777; }
   #form { position: fixed; top: 30vh; left: 0; right: 0; text-align: center; font-size: 4vh; }
   #form input { font-size: 5vh; width: 9em; text-align: center; letter-spacing: .2em; padding: .3em; border-radius: .3em; border: 0; }
   #form button { font-size: 4vh; padding: .3em 1em; margin-left: .5em; }
@@ -23,20 +24,69 @@
   <button id="go">Connect</button>
 </div>
 <div id="overlay" class="center">Loading…</div>
+<div id="info"></div>
 
-<script src="https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js"></script>
+<!-- Runs first, in the oldest JavaScript, so any later failure is shown on screen instead of a stuck "Loading…". -->
+<script>
+var RECEIVER_VERSION = '2';
+var receiverStarted = false;
+
+function browserInfo() {
+  var ua = navigator.userAgent || '';
+  var chrome = ua.match(/Chrome\/(\d+)/);
+  var tizen = ua.match(/Tizen[ \/]?([\d.]+)/);
+  var parts = [];
+  if (tizen) parts.push('Tizen ' + tizen[1]);
+  parts.push(chrome ? 'Chrome ' + chrome[1] : ua.slice(0, 90));
+  return parts.join(', ') + ' · receiver v' + RECEIVER_VERSION;
+}
+document.getElementById('info').textContent = browserInfo();
+
+function showProblem(text) {
+  var o = document.getElementById('overlay');
+  o.textContent = text;
+  o.className = 'center';
+  o.style.display = '';
+  document.getElementById('info').style.display = '';
+}
+
+window.onerror = function (msg, src, line) {
+  showProblem('Error: ' + msg + (line ? ' (line ' + line + ')' : '') +
+    '. Send this message and the grey text below to whoever set this up.');
+};
+
+// Promise.prototype.finally is missing before Chrome 63; PeerJS uses it.
+if (window.Promise && !Promise.prototype['finally']) {
+  Promise.prototype['finally'] = function (fn) {
+    return this.then(
+      function (v) { return Promise.resolve(fn()).then(function () { return v; }); },
+      function (e) { return Promise.resolve(fn()).then(function () { throw e; }); }
+    );
+  };
+}
+
+setTimeout(function () {
+  if (!receiverStarted) showProblem('Still loading after 20 seconds. Reload the page; if it keeps happening, check the TV\'s internet connection.');
+}, 20000);
+</script>
+
+<script src="peerjs.min.js"></script>
 <script>
 (function () {
+  receiverStarted = true;
   var ID_PREFIX = 'tvcast-';
   var video = document.getElementById('v');
   var overlay = document.getElementById('overlay');
-  var code = (new URLSearchParams(location.search).get('code') || '').trim().toLowerCase();
+  var info = document.getElementById('info');
+  var m = /[?&]code=([^&#]*)/.exec(location.search);
+  var code = m ? decodeURIComponent(m[1].replace(/\+/g, ' ')).replace(/^\s+|\s+$/g, '').toLowerCase() : '';
   var peer = null, conn = null, call = null, retryTimer = null, soundOn = false;
 
   function say(text, center) {
     overlay.textContent = text;
     overlay.className = center ? 'center' : '';
     overlay.style.display = text ? '' : 'none';
+    info.style.display = center ? '' : 'none'; // hide the version line while the picture is showing
   }
 
   if (typeof RTCPeerConnection === 'undefined') {
@@ -44,17 +94,17 @@
     return;
   }
   if (typeof Peer === 'undefined') {
-    say("Could not load PeerJS. Check the TV's internet connection.", true);
+    say('This TV browser could not run the connection library, probably because it is too old. Try Screen Mirroring instead.', true);
     return;
   }
 
   // No code in the URL yet: ask for it, then reload with ?code= so the page can be bookmarked.
   if (!code) {
     document.getElementById('form').className = '';
-    say('');
+    say('', true);
     var input = document.getElementById('codeInput');
     var submit = function () {
-      var c = input.value.trim().toLowerCase();
+      var c = input.value.replace(/^\s+|\s+$/g, '').toLowerCase();
       if (c) location.search = '?code=' + encodeURIComponent(c);
     };
     document.getElementById('go').onclick = submit;
@@ -91,19 +141,24 @@
   }
 
   function startPeer() {
-    say('Connecting…', true);
+    say('Connecting to the signaling server…', true);
     var p = new Peer({ debug: 1 });
     peer = p;
-    p.on('open', function () { if (p === peer) dial(); });
+    p.on('open', function () {
+      if (p !== peer) return;
+      say('Looking for the laptop… (code ' + code + ')', true);
+      dial();
+    });
     p.on('call', function (incoming) {
       if (p !== peer) return;
       if (call) { try { call.close(); } catch (e) {} }
       call = incoming;
       clearTimeout(retryTimer);
       incoming.answer(); // receive only
+      say('Laptop found. Starting the picture…', true);
       incoming.on('stream', function (s) {
         video.srcObject = s;
-        var pr = video.play(); if (pr && pr.catch) pr.catch(function () {});
+        var pr = video.play(); if (pr && pr['catch']) pr['catch'](function () {});
         if (soundOn) { say(''); return; }
         say('Press OK / Enter on the remote for sound and full screen', false);
         setTimeout(function () { if (call === incoming && !soundOn) say(''); }, 6000);
@@ -132,11 +187,11 @@
   function enableSound() {
     soundOn = true;
     video.muted = false;
-    var pr = video.play(); if (pr && pr.catch) pr.catch(function () {});
+    var pr = video.play(); if (pr && pr['catch']) pr['catch'](function () {});
     var el = document.documentElement;
     var fs = el.requestFullscreen || el.webkitRequestFullscreen;
     if (fs && !document.fullscreenElement && !document.webkitFullscreenElement) {
-      try { var r = fs.call(el); if (r && r.catch) r.catch(function () {}); } catch (e) {}
+      try { var r = fs.call(el); if (r && r['catch']) r['catch'](function () {}); } catch (e) {}
     }
     if (call) say('');
   }
