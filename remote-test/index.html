@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="TV Test">
+<title>TV connection test</title>
+<style>
+  body { font: 17px -apple-system, system-ui, sans-serif; margin: 0; padding: 20px 18px 40px; background: #0b0d12; color: #e8eaf0; }
+  h1 { font-size: 24px; margin: 8px 0 4px; }
+  p { color: #aab0bd; line-height: 1.45; margin: 6px 0; }
+  .step { background: #171a21; border-radius: 16px; padding: 16px; margin-top: 16px; }
+  .step h2 { font-size: 18px; margin: 0 0 6px; }
+  label { display: block; font-size: 14px; color: #aab0bd; margin-top: 8px; }
+  input { width: 100%; box-sizing: border-box; font-size: 18px; padding: 10px 12px; margin-top: 6px; border-radius: 10px; border: 1px solid #333846; background: #0f1218; color: #fff; }
+  a.btn, button { display: block; width: 100%; box-sizing: border-box; text-align: center; font: 600 17px -apple-system, system-ui, sans-serif; padding: 14px; margin-top: 12px; border-radius: 12px; border: 0; background: #2f6fed; color: #fff; text-decoration: none; }
+  #result { margin-top: 16px; padding: 14px; border-radius: 12px; background: #20242e; font-weight: 600; }
+  #result.ok { background: #0f3d22; color: #7ee2a0; }
+  #result.bad { background: #451a1a; color: #ffaaaa; }
+  #log { margin-top: 10px; font: 12px ui-monospace, Menlo, monospace; color: #8a90a0; white-space: pre-wrap; word-break: break-all; }
+  ol { padding-left: 20px; color: #aab0bd; line-height: 1.5; margin: 6px 0; }
+</style>
+</head>
+<body>
+  <h1>TV connection test</h1>
+  <p>Checks whether this iPhone can control the TV directly over Wi-Fi, with no server in between. Be on your home Wi-Fi.</p>
+
+  <div class="step">
+    <h2>1. Trust the TV (once)</h2>
+    <label for="ip">TV address</label>
+    <input id="ip" inputmode="decimal" placeholder="e.g. 192.168.1.115" autocomplete="off">
+    <a class="btn" id="trust" href="#" target="_blank" rel="noopener">Open the TV's security page</a>
+    <ol>
+      <li>Safari says <b>This Connection Is Not Private</b>. That's expected: the TV made its own certificate.</li>
+      <li>Tap <b>Show Details</b>, then <b>visit this website</b>, then <b>Visit Website</b>.</li>
+      <li>Whatever appears next (even an error or a blank page) is fine. Come back to this tab.</li>
+    </ol>
+  </div>
+
+  <div class="step">
+    <h2>2. Test</h2>
+    <p>Watch the TV. The first time, it asks to <b>Allow</b> "iPhone remote": press Allow on the TV remote. If the test works, the volume goes up one step and back down.</p>
+    <button id="test">Test the connection</button>
+    <div id="result">Not run yet.</div>
+    <div id="log"></div>
+  </div>
+
+  <div class="step">
+    <h2>3. Test from the Home Screen</h2>
+    <p>If step 2 worked: tap <b>Share</b> → <b>Add to Home Screen</b>, open "TV Test" from your Home Screen, and tap <b>Test the connection</b> again. This checks whether the trust from step 1 carries over to a Home Screen app.</p>
+  </div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const NAME = btoa('iPhone remote');
+const ipInput = $('ip');
+ipInput.value = decodeURIComponent(location.hash.slice(1)) || localStorage.getItem('tvIp') || '';
+
+function ip() { return ipInput.value.trim(); }
+function updateTrustLink() { $('trust').href = ip() ? `https://${ip()}:8002/` : '#'; }
+ipInput.addEventListener('input', () => { localStorage.setItem('tvIp', ip()); updateTrustLink(); });
+updateTrustLink();
+
+function log(text) { $('log').textContent += new Date().toLocaleTimeString() + '  ' + text + '\n'; }
+function result(text, cls) { const r = $('result'); r.textContent = text; r.className = cls || ''; }
+
+let ws = null;
+$('test').addEventListener('click', () => {
+  if (!ip()) { result('Enter the TV address first.', 'bad'); return; }
+  localStorage.setItem('tvIp', ip());
+  if (ws) { try { ws.close(); } catch (e) {} }
+  $('log').textContent = '';
+  const token = localStorage.getItem('tvToken');
+  let url = `wss://${ip()}:8002/api/v2/channels/samsung.remote.control?name=${NAME}`;
+  if (token) url += `&token=${token}`;
+  result('Connecting…');
+  log('standalone app: ' + (navigator.standalone ? 'yes (Home Screen)' : 'no (Safari)'));
+  log('connecting to ' + url.replace(/token=\w+/, 'token=…'));
+  let opened = false, done = false;
+  try { ws = new WebSocket(url); } catch (e) { result('Could not start: ' + e.message, 'bad'); return; }
+  const giveUp = setTimeout(() => {
+    if (done) return;
+    result(opened ? 'Connected, but the TV did not accept it within 45 seconds. Did an Allow prompt appear on the TV?' : 'No connection within 45 seconds.', 'bad');
+    try { ws.close(); } catch (e) {}
+  }, 45000);
+  ws.onopen = () => { opened = true; log('connection open'); result('Connected. Waiting for the TV to accept (press Allow on the TV if asked)…'); };
+  ws.onmessage = (e) => {
+    let msg; try { msg = JSON.parse(e.data); } catch (err) { return; }
+    log('event: ' + msg.event);
+    if (msg.event === 'ms.channel.connect') {
+      if (msg.data && msg.data.token) { localStorage.setItem('tvToken', msg.data.token); log('token saved'); }
+      const key = (k) => ws.send(JSON.stringify({ method: 'ms.remote.control', params: { Cmd: 'Click', DataOfCmd: k, Option: 'false', TypeOfRemote: 'SendRemoteKey' } }));
+      key('KEY_VOLUP');
+      setTimeout(() => { key('KEY_VOLDOWN'); }, 1500);
+      setTimeout(() => {
+        done = true; clearTimeout(giveUp);
+        result('It works: this iPhone controlled the TV directly. Did the volume go up and back down?', 'ok');
+        ws.close();
+      }, 2500);
+    } else if (msg.event === 'ms.channel.unauthorized' || msg.event === 'ms.channel.timeOut') {
+      done = true; clearTimeout(giveUp);
+      result('The TV refused (' + msg.event + '). Run the test again and press Allow on the TV.', 'bad');
+    }
+  };
+  ws.onerror = () => { log('connection error'); };
+  ws.onclose = (e) => {
+    log('closed (code ' + e.code + ')');
+    if (done) return;
+    done = true; clearTimeout(giveUp);
+    if (!opened) result('Could not connect. Most likely Safari does not trust the TV yet: do step 1, then try again. (code ' + e.code + ')', 'bad');
+    else result('The TV closed the connection before accepting it. Try again and press Allow on the TV.', 'bad');
+  };
+});
+</script>
+</body>
+</html>
