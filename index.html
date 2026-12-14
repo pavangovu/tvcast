@@ -1,0 +1,150 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TV Cast Receiver</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #eee; font-family: sans-serif; overflow: hidden; }
+  video { position: fixed; top: 0; left: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+  #overlay { position: fixed; left: 0; right: 0; bottom: 6vh; text-align: center; font-size: 3vh; text-shadow: 0 0 8px #000; padding: 0 5vw; }
+  #overlay.center { top: 42vh; bottom: auto; font-size: 4vh; }
+  #form { position: fixed; top: 30vh; left: 0; right: 0; text-align: center; font-size: 4vh; }
+  #form input { font-size: 5vh; width: 9em; text-align: center; letter-spacing: .2em; padding: .3em; border-radius: .3em; border: 0; }
+  #form button { font-size: 4vh; padding: .3em 1em; margin-left: .5em; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<video id="v" autoplay playsinline muted></video>
+<div id="form" class="hidden">
+  <div>Enter the room code shown in the Chrome extension</div><br>
+  <input id="codeInput" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <button id="go">Connect</button>
+</div>
+<div id="overlay" class="center">Loading…</div>
+
+<script src="https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js"></script>
+<script>
+(function () {
+  var ID_PREFIX = 'tvcast-';
+  var video = document.getElementById('v');
+  var overlay = document.getElementById('overlay');
+  var code = (new URLSearchParams(location.search).get('code') || '').trim().toLowerCase();
+  var peer = null, conn = null, call = null, retryTimer = null, soundOn = false;
+
+  function say(text, center) {
+    overlay.textContent = text;
+    overlay.className = center ? 'center' : '';
+    overlay.style.display = text ? '' : 'none';
+  }
+
+  if (typeof RTCPeerConnection === 'undefined') {
+    say('This TV browser does not support WebRTC, so it cannot receive the cast. Try Screen Mirroring instead.', true);
+    return;
+  }
+  if (typeof Peer === 'undefined') {
+    say("Could not load PeerJS. Check the TV's internet connection.", true);
+    return;
+  }
+
+  // No code in the URL yet: ask for it, then reload with ?code= so the page can be bookmarked.
+  if (!code) {
+    document.getElementById('form').className = '';
+    say('');
+    var input = document.getElementById('codeInput');
+    var submit = function () {
+      var c = input.value.trim().toLowerCase();
+      if (c) location.search = '?code=' + encodeURIComponent(c);
+    };
+    document.getElementById('go').onclick = submit;
+    input.onkeydown = function (e) { if (e.keyCode === 13) submit(); };
+    input.focus();
+    return;
+  }
+
+  function scheduleRetry(ms) {
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(dial, ms || 3000);
+  }
+
+  // Ask the laptop for the stream. It replies by calling us.
+  function dial() {
+    if (!peer || peer.destroyed) { startPeer(); return; }
+    if (peer.disconnected) { peer.reconnect(); scheduleRetry(); return; }
+    if (call) return;
+    var old = conn; conn = null;
+    if (old) { try { old.close(); } catch (e) {} }
+    var c = peer.connect(ID_PREFIX + code);
+    conn = c;
+    c.on('close', function () {
+      if (conn === c) { conn = null; endCall('Cast ended. Waiting for the laptop…'); }
+    });
+    scheduleRetry(8000);
+  }
+
+  function endCall(msg) {
+    if (call) { var c = call; call = null; try { c.close(); } catch (e) {} }
+    video.srcObject = null;
+    say(msg, true);
+    scheduleRetry(2000);
+  }
+
+  function startPeer() {
+    say('Connecting…', true);
+    var p = new Peer({ debug: 1 });
+    peer = p;
+    p.on('open', function () { if (p === peer) dial(); });
+    p.on('call', function (incoming) {
+      if (p !== peer) return;
+      if (call) { try { call.close(); } catch (e) {} }
+      call = incoming;
+      clearTimeout(retryTimer);
+      incoming.answer(); // receive only
+      incoming.on('stream', function (s) {
+        video.srcObject = s;
+        var pr = video.play(); if (pr && pr.catch) pr.catch(function () {});
+        if (soundOn) { say(''); return; }
+        say('Press OK / Enter on the remote for sound and full screen', false);
+        setTimeout(function () { if (call === incoming && !soundOn) say(''); }, 6000);
+      });
+      incoming.on('close', function () {
+        if (call === incoming) { call = null; endCall('Cast ended. Waiting for the laptop…'); }
+      });
+    });
+    p.on('error', function (err) {
+      if (p !== peer) return;
+      if (err.type === 'peer-unavailable') {
+        say('Waiting for the laptop… click "Choose screen & cast" in the extension. (code ' + code + ')', true);
+      } else {
+        say('Connection problem (' + err.type + '). Retrying…', true);
+      }
+      if (['network', 'server-error', 'socket-error', 'socket-closed'].indexOf(err.type) !== -1) {
+        peer = null;
+        try { p.destroy(); } catch (e) {}
+      }
+      if (!call) scheduleRetry(3000);
+    });
+    p.on('disconnected', function () { if (p === peer && !p.destroyed) p.reconnect(); });
+  }
+
+  // Browsers start video muted; one key press unmutes and goes full screen.
+  function enableSound() {
+    soundOn = true;
+    video.muted = false;
+    var pr = video.play(); if (pr && pr.catch) pr.catch(function () {});
+    var el = document.documentElement;
+    var fs = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (fs && !document.fullscreenElement && !document.webkitFullscreenElement) {
+      try { var r = fs.call(el); if (r && r.catch) r.catch(function () {}); } catch (e) {}
+    }
+    if (call) say('');
+  }
+  document.addEventListener('keydown', function (e) { if (e.keyCode === 13) enableSound(); });
+  document.addEventListener('click', enableSound);
+
+  startPeer();
+})();
+</script>
+</body>
+</html>
