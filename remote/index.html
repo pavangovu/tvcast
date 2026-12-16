@@ -174,7 +174,7 @@ function showHelp(kind) {
     $('helpBody').innerHTML = '<p>Enter the TV\'s address in Settings.</p><button class="primary" onclick="openSettings()">Open Settings</button>';
   } else if (kind === 'allow') {
     $('helpTitle').textContent = 'Press Allow on the TV';
-    $('helpBody').innerHTML = '<p>The TV is asking whether to let this phone control it. Choose <b>Allow</b> with the TV remote. It only asks once.</p>';
+    $('helpBody').innerHTML = '<p>The TV is asking whether to let this phone control it. Choose <b>Allow</b> with the TV remote. It only asks once.</p><p>If it keeps asking: on the TV open <b>Settings → General → External Device Manager → Device Connect Manager</b> and set <b>Access Notification</b> to <b>First Time Only</b>.</p>';
   } else {
     $('helpTitle').textContent = 'Can\'t reach the TV';
     $('helpBody').innerHTML =
@@ -224,8 +224,10 @@ let statusWs = null, statusReady = false, statusSeq = 0;
 const statusWaiting = {}, statusQueue = [];
 function openStatus() {
   if (statusWs || !settings.ip) return;
+  // Send the saved token here too: without it the TV can treat this as a new device and ask to Allow.
+  const token = localStorage.getItem('tvToken');
   let s;
-  try { s = new WebSocket(`wss://${settings.ip}:8002/api/v2/channels/com.tvcast.status?name=${CLIENT_NAME}`); } catch (e) { return; }
+  try { s = new WebSocket(`wss://${settings.ip}:8002/api/v2/channels/com.tvcast.status?name=${CLIENT_NAME}${token ? `&token=${token}` : ''}`); } catch (e) { return; }
   statusWs = s; statusReady = false;
   s.onmessage = (e) => {
     let m; try { m = JSON.parse(e.data); } catch (err) { return; }
